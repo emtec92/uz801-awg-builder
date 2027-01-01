@@ -1,0 +1,87 @@
+name: Build AmneziaWG Tools (ARM64)
+
+on:
+  schedule:
+    - cron: '0 4 * * 1' # проверка раз в неделю (понедельник 04:00 UTC)
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Тег amneziawg-tools (пусто = самый свежий)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu make curl jq dpkg-dev
+
+      - name: Resolve version
+        id: ver
+        run: |
+          INPUT_TAG="${{ github.event.inputs.tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG=$(curl -fsSL https://api.github.com/repos/amnezia-vpn/amneziawg-tools/releases/latest | jq -r '.tag_name')
+          fi
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "Resolved: $TAG ($VER)"
+
+      - name: Download & cross-compile amneziawg-tools
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.ver }}"
+          curl -fsSLo awgt.tar.gz "https://github.com/amnezia-vpn/amneziawg-tools/archive/refs/tags/${TAG}.tar.gz"
+          mkdir -p src pkg/DEBIAN
+          tar -xzf awgt.tar.gz -C src --strip-components=1
+
+          make -C src/src CC=aarch64-linux-gnu-gcc STRIP=aarch64-linux-gnu-strip RUNSTATEDIR=/run -j$(nproc)
+          make -C src/src DESTDIR="$PWD/pkg" PREFIX=/usr WITH_WGQUICK=yes WITH_SYSTEMDUNITS=yes RUNSTATEDIR=/run install
+          aarch64-linux-gnu-strip pkg/usr/bin/awg
+
+          cat << EOF > pkg/DEBIAN/control
+          Package: amneziawg-tools
+          Version: ${VER}
+          Section: net
+          Priority: optional
+          Architecture: arm64
+          Depends: libc6, iproute2, bash
+          Maintainer: uz801-awg-builder
+          Description: AmneziaWG userspace tools (awg, awg-quick) for ARM64
+          EOF
+
+          DEB="amneziawg-tools_${VER}_arm64.deb"
+          dpkg-deb --build --root-owner-group pkg "$DEB"
+          SHA=$(sha256sum "$DEB" | awk '{print $1}')
+          REPO="${{ github.repository }}"
+
+          cat << EOF > awg-latest.json
+          {
+            "version": "${VER}",
+            "tag": "${TAG}",
+            "deb_url": "https://github.com/${REPO}/releases/download/latest/${DEB}",
+            "sha256": "${SHA}",
+            "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+
+          cat awg-latest.json
+
+      - name: Publish GitHub Release (latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DEB="amneziawg-tools_${{ steps.ver.outputs.ver }}_arm64.deb"
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest "$DEB" awg-latest.json \
+            --title "AmneziaWG Tools ${{ steps.ver.outputs.ver }}" \
+            --notes "ARM64 deb build for UZ801 Debian (${{ steps.ver.outputs.tag }})"
